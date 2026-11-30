@@ -24,7 +24,7 @@ size_t swap_out (const void *kpage)
   lock_release (&swap_lock);
   if (slot == BITMAP_ERROR) PANIC ("swap full");
   for (size_t i = 0; i < SECTORS_PER_PAGE; i++)
-    block_write (swap_dev, slot * SECTORS_PER_PAGE + i,
+    block_write (swap_dev, slot * SECTORS_PER_PAGE + i, 
                  (const uint8_t *) kpage + i * BLOCK_SECTOR_SIZE);
   return slot;
 }

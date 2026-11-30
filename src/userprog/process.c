@@ -38,6 +38,7 @@ struct exec_args
   char *cmdline;
   struct child_info *cp; // userprogram child info structure
   struct pipe *stdin_pipe; // Pipe for standard input of the child process
+  struct dir *cwd;
 };
 
 /* Starts a new thread running a user program loaded from
@@ -87,6 +88,8 @@ process_execute (const char *file_name)
   sema_init (&cp->load_sema, 0);
   args->cmdline = fn_copy;
   args->cp = cp;
+  args->cwd = thread_current ()->cwd != NULL
+              ? dir_reopen (thread_current ()->cwd) : NULL;
 
   args->stdin_pipe = pipe_find_pair(thread_current());
   if (args->stdin_pipe != NULL)
@@ -100,6 +103,7 @@ process_execute (const char *file_name)
       palloc_free_page (fn_copy);
       if (args->stdin_pipe != NULL)
         pipe_drop_reader(args->stdin_pipe);
+      dir_close (args->cwd);
       free (args);
       free (cp);
       return TID_ERROR;
@@ -130,6 +134,7 @@ start_process (void *args_)
   bool success;
 
   cur->child_self = args->cp;
+  cur->cwd = args->cwd;
   if (args->stdin_pipe != NULL)
     fd_install_pipe_reader(cur, 0, args->stdin_pipe);
   free (args);
@@ -241,14 +246,14 @@ process_exit (void)
     printf ("%s: exit(%d)\n", cur->name, cur->exit_status);
 
   fd_table_close_all(cur);
-  lock_acquire (&filesys_lock);
 
   if (cur->exec_file != NULL)
   {
     file_close (cur->exec_file);
     cur->exec_file = NULL;
   }
-  lock_release (&filesys_lock);
+  dir_close (cur->cwd);
+  cur->cwd = NULL;
 
   struct list_elem *e = list_begin (&cur->child_list);
   while (e != list_end (&cur->child_list))
@@ -395,7 +400,6 @@ load (const char *file_name, int argc, char **argv, void (**eip) (void), void **
   off_t file_ofs;
   bool success = false;
   int i;
-  lock_acquire (&filesys_lock);
 
   /* Allocate and activate page directory. */
   t->pagedir = pagedir_create ();
@@ -501,7 +505,6 @@ load (const char *file_name, int argc, char **argv, void (**eip) (void), void **
     file_close (file);
 
   /* We arrive here whether the load is successful or not. */
-  lock_release (&filesys_lock);
   return success;
 }
 
@@ -600,7 +603,7 @@ load_segment (struct file *file, off_t ofs, uint8_t *upage,
       if (read_bytes + zero_bytes >= HPGSIZE && ((uint32_t) pg_round_down(upage) & HPGMASK) == 0) {
 #ifdef VM
 	/* Huge page 4MB */
-        size_t hpage_read_bytes = read_bytes < HPGSIZE ? read_bytes : HPGSIZE;
+  size_t hpage_read_bytes = read_bytes < HPGSIZE ? read_bytes : HPGSIZE;
 	size_t hpage_zero_bytes = HPGSIZE - hpage_read_bytes;
 
 	void *kpage = palloc_get_multiple (PAL_USER, HPGSIZE / PGSIZE);

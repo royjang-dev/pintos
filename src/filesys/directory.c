@@ -21,12 +21,37 @@ struct dir_entry
     bool in_use;                        /* In use or free? */
   };
 
-/* Creates a directory with space for ENTRY_CNT entries in the
-   given SECTOR.  Returns true if successful, false on failure. */
+/* Creates a directory in SECTOR whose ".." points at PARENT.
+   Returns true if successful, false on failure. */
 bool
-dir_create (block_sector_t sector, size_t entry_cnt)
+dir_create (block_sector_t sector, block_sector_t parent)
 {
-  return inode_create (sector, entry_cnt * sizeof (struct dir_entry));
+  struct dir_entry e[2];
+  struct inode *inode;
+  bool success;
+
+  memset (e, 0, sizeof e);
+  e[0].inode_sector = sector;
+  e[0].in_use = true;
+  strlcpy (e[0].name, ".", sizeof e[0].name);
+  e[1].inode_sector = parent;
+  e[1].in_use = true;
+  strlcpy (e[1].name, "..", sizeof e[1].name);
+
+  if (!inode_create (sector, sizeof e, true))
+    return false;
+  inode = inode_open (sector);
+  if (inode == NULL)
+    return false;
+  success = inode_write_at (inode, e, sizeof e, 0) == sizeof e;
+  inode_close (inode);
+  return success;
+}
+
+static bool
+is_dot (const char *name)
+{
+  return !strcmp (name, ".") || !strcmp (name, "..");
 }
 
 /* Opens and returns the directory for the given INODE, of which
@@ -124,10 +149,11 @@ dir_lookup (const struct dir *dir, const char *name,
   ASSERT (dir != NULL);
   ASSERT (name != NULL);
 
-  if (lookup (dir, name, &e, NULL))
+  *inode = NULL;
+  inode_lock (dir->inode);
+  if (!inode_is_removed (dir->inode) && lookup (dir, name, &e, NULL))
     *inode = inode_open (e.inode_sector);
-  else
-    *inode = NULL;
+  inode_unlock (dir->inode);
 
   return *inode != NULL;
 }
@@ -152,6 +178,10 @@ dir_add (struct dir *dir, const char *name, block_sector_t inode_sector)
   if (*name == '\0' || strlen (name) > NAME_MAX)
     return false;
 
+  inode_lock (dir->inode);
+  if (inode_is_removed (dir->inode))
+    goto done;
+
   /* Check that NAME is not in use. */
   if (lookup (dir, name, NULL, NULL))
     goto done;
@@ -175,6 +205,7 @@ dir_add (struct dir *dir, const char *name, block_sector_t inode_sector)
   success = inode_write_at (dir->inode, &e, sizeof e, ofs) == sizeof e;
 
  done:
+  inode_unlock (dir->inode);
   return success;
 }
 
@@ -192,6 +223,11 @@ dir_remove (struct dir *dir, const char *name)
   ASSERT (dir != NULL);
   ASSERT (name != NULL);
 
+  if (is_dot (name))
+    return false;
+
+  inode_lock (dir->inode);
+
   /* Find directory entry. */
   if (!lookup (dir, name, &e, &ofs))
     goto done;
@@ -200,6 +236,28 @@ dir_remove (struct dir *dir, const char *name)
   inode = inode_open (e.inode_sector);
   if (inode == NULL)
     goto done;
+
+  if (inode_is_dir (inode))
+    {
+      struct dir *victim = dir_open (inode_reopen (inode));
+      char child[NAME_MAX + 1];
+      bool empty;
+
+      if (victim == NULL)
+        goto done;
+      inode_lock (inode);
+      empty = !dir_readdir (victim, child);
+      if (empty)
+        {
+          e.in_use = false;
+          success = inode_write_at (dir->inode, &e, sizeof e, ofs) == sizeof e;
+          if (success)
+            inode_remove (inode);
+        }
+      inode_unlock (inode);
+      dir_close (victim);
+      goto done;
+    }
 
   /* Erase directory entry. */
   e.in_use = false;
@@ -211,6 +269,7 @@ dir_remove (struct dir *dir, const char *name)
   success = true;
 
  done:
+  inode_unlock (dir->inode);
   inode_close (inode);
   return success;
 }
@@ -226,7 +285,7 @@ dir_readdir (struct dir *dir, char name[NAME_MAX + 1])
   while (inode_read_at (dir->inode, &e, sizeof e, dir->pos) == sizeof e) 
     {
       dir->pos += sizeof e;
-      if (e.in_use)
+      if (e.in_use && !is_dot (e.name))
         {
           strlcpy (name, e.name, NAME_MAX + 1);
           return true;

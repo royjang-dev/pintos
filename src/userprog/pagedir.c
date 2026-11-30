@@ -215,7 +215,7 @@ pagedir_set_accessed (uint32_t *pd, const void *vpage, bool accessed)
         *pte |= PTE_A;
       else 
         {
-          *pte &= ~(uint32_t) PTE_A; 
+          *pte &= ~(uint32_t) PTE_A;
           invalidate_pagedir (pd);
         }
     }

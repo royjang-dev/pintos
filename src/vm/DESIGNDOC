@@ -84,9 +84,16 @@ void *user_esp;                 /* User esp saved at syscall entry. */
 >> A2: In a few paragraphs, describe your code for locating the frame,
 >> if any, that contains the data of a given page.
 
-Each process maintains a per thread supplemental_page_table mapping page-aligned user virutal addresses to struct page matadata entries. When a user memory access misses in the hardware page directory, pagedir, and triggers a page fault, the fault address is rounded down to a page boundary and looked up in the current thread's SPT.
+Each process maintains a per thread supplemental_page_table mapping page-aligned user virutal addresses to struct page matadata entries. 
+When a user memory access misses in the hardware page directory, pagedir, and triggers a page fault, the fault address is rounded down to a 
+page boundary and looked up in the current thread's SPT.
 
-If no struct page entry exists, fault_load() checks is_stack_access(fault_addr, esp) to dertermine whether the fault is a valid stack growth access, if so, it dynamically inserts a new PAGE_ZERO entry into the SPT. Once struct page is retreived, we acquire p->lock and inspect p->frame. If p->frame is already non NULL, the page is already in physical memory. Otherwise, page_load(p) allocates a physical frame with frame_alloc(p) and adds to kpage from one of three sources depending on p's state: swapping back in via swap_in(p->swap_slot, kpage),if p->swap_slot != SWAP_NONE, reading p->read_bytes from p->file at p->ofs and zeroing p->zero_bytes for PAGE_FILE / PAGE_MMAP, or zeroing the full page, memset(kpage, 0, PGSIZE) for PAGE_ZERO. Finally, pagedir_set_page() installs the mapping in the hardware page table.
+If no struct page entry exists, fault_load() checks is_stack_access(fault_addr, esp) to dertermine whether the fault is a valid stack growth access, 
+if so, it dynamically inserts a new PAGE_ZERO entry into the SPT. Once struct page is retreived, we acquire p->lock and inspect p->frame. 
+If p->frame is already non NULL, the page is already in physical memory. Otherwise, page_load(p) allocates a physical frame with frame_alloc(p) and 
+adds to kpage from one of three sources depending on p's state: swapping back in via swap_in(p->swap_slot, kpage),if p->swap_slot != SWAP_NONE, 
+reading p->read_bytes from p->file at p->ofs and zeroing p->zero_bytes for PAGE_FILE / PAGE_MMAP, or zeroing the full page, 
+memset(kpage, 0, PGSIZE) for PAGE_ZERO. Finally, pagedir_set_page() installs the mapping in the hardware page table.
 
 >> A3: How does your code coordinate accessed and dirty bits between
 >> kernel and user virtual addresses that alias a single frame, or

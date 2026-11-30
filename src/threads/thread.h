@@ -127,9 +127,9 @@ struct thread
     struct child_info *child_self; /* Pointer to this thread's child info structure. */
     int exit_status; /* Exit status of this thread. */
 
-   //  struct file *fd_table[128]; /* File descriptor table for this thread. */
     struct fd_entry *fd_table[FD_MAX]; /* File descriptor table for this thread. */
     struct file *exec_file; /* Executable file of this thread. */
+    struct dir *cwd;                    /* Current working directory. */
    #endif
 
    #ifdef VM

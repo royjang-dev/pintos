@@ -9,6 +9,8 @@
 #include "userprog/process.h"
 #include "filesys/file.h"
 #include "filesys/filesys.h"
+#include "filesys/directory.h"
+#include "filesys/inode.h"
 #include "devices/input.h"
 #include "lib/limits.h"
 #include "threads/malloc.h"
@@ -38,6 +40,11 @@ static void sys_exit (int status);
 static void sys_close (int fd);
 static void sys_halt (void);
 static int sys_pipe (int pipefd[2]);
+static bool sys_chdir (const char *dir);
+static bool sys_mkdir (const char *dir);
+static bool sys_readdir (int fd, char *name);
+static bool sys_isdir (int fd);
+static int sys_inumber (int fd);
 #ifdef VM
 static int sys_mmap (int fd, void *addr);
 static void sys_munmap (int mapid);
@@ -49,12 +56,13 @@ static int pipe_write (struct pipe *p, const uint8_t *src, unsigned size);
 
 struct lock filesys_lock;  /* Lock for synchronizing access to the file system. */
 
-enum fd_type { FD_FILE, FD_PIPE_R, FD_PIPE_W };
+enum fd_type { FD_FILE, FD_DIR, FD_PIPE_R, FD_PIPE_W };
 
 struct fd_entry
   {
     enum fd_type type;
     struct file *file;          /* FD_FILE only. */
+    struct dir *dir;            /* FD_DIR only. */
     struct pipe *pipe;          /* FD_PIPE_R / FD_PIPE_W only. */
   };
 
@@ -116,6 +124,8 @@ read_user_byte (const void *uaddr)
   return b;
 }
 
+/* Reads a 32-bit word at user virtual address UADDR. UADDR must be below PHYS_BASE.
+   Returns the word value if successful, exits on failure. */
 static uint32_t
 read_user_word (const void *uaddr) 
 {
@@ -135,7 +145,7 @@ check_user_string (const char *s)
   return p - s + 1;
 }
 
-/* Makes [BUF, BUF+SIZE) resident and unevictable so the kernel cannot fault on it while holding filesys_lock. Exits the process on failure. */
+/* Makes the user memory range [BUF, BUF+SIZE) resident and unevictable so the kernel cannot fault on it while holding filesys_lock. Exits the process on failure. */
 static void
 pin_user (const void *buf UNUSED, size_t size UNUSED, bool write UNUSED)
 {
@@ -246,6 +256,21 @@ syscall_handler (struct intr_frame *f)
     case SYS_PIPE:
       f->eax = sys_pipe ((int *) ARG(1));
       break;
+    case SYS_CHDIR:
+      f->eax = sys_chdir ((const char *) ARG(1));
+      break;
+    case SYS_MKDIR:
+      f->eax = sys_mkdir ((const char *) ARG(1));
+      break;
+    case SYS_READDIR:
+      f->eax = sys_readdir ((int) ARG(1), (char *) ARG(2));
+      break;
+    case SYS_ISDIR:
+      f->eax = sys_isdir ((int) ARG(1));
+      break;
+    case SYS_INUMBER:
+      f->eax = sys_inumber ((int) ARG(1));
+      break;
 #ifdef VM
     case SYS_MMAP:
       f->eax = sys_mmap ((int) ARG(1), (void *) ARG(2));
@@ -269,20 +294,14 @@ sys_mmap (int fd, void *addr)
   if (f == NULL)
     return -1;
 
-  lock_acquire (&filesys_lock);
   struct file *mf = file_reopen (f);
   off_t length = mf != NULL ? file_length (mf) : 0;
-  lock_release (&filesys_lock);
   if (mf == NULL)
     return -1;
 
   int id = mmap_create (mf, addr, length);
   if (id < 0)
-    {
-      lock_acquire (&filesys_lock);
-      file_close (mf);
-      lock_release (&filesys_lock);
-    }
+    file_close (mf);
   return id;
 }
 
@@ -316,9 +335,7 @@ static bool sys_create (const char *name, unsigned size)
 {
   size_t n = check_user_string (name);
   pin_user (name, n, false);
-  lock_acquire (&filesys_lock);
   bool ok = filesys_create (name, size);
-  lock_release (&filesys_lock);
   unpin_user (name, n);
   return ok;
 }
@@ -327,9 +344,7 @@ static bool sys_remove (const char *name)
 {
   size_t n = check_user_string (name);
   pin_user (name, n, false);
-  lock_acquire (&filesys_lock);
   bool ok = filesys_remove (name);
-  lock_release (&filesys_lock);
   unpin_user (name, n);
   return ok;
 }
@@ -346,9 +361,7 @@ sys_open (const char *name)
 {
   size_t n = check_user_string (name);
   pin_user (name, n, false);
-  lock_acquire (&filesys_lock);
   struct file *f = filesys_open (name);
-  lock_release (&filesys_lock);
   unpin_user (name, n);
   if (f == NULL)
     return -1;
@@ -359,12 +372,22 @@ sys_open (const char *name)
   if (e == NULL || fd < 0)
     {
       free (e);
-      lock_acquire (&filesys_lock);
       file_close (f);
-      lock_release (&filesys_lock);
       return -1;
     }
-  e->type = FD_FILE;  e->file = f;  e->pipe = NULL;
+  e->type = FD_FILE;  e->file = f;  e->dir = NULL;  e->pipe = NULL;
+  if (inode_is_dir (file_get_inode (f)))
+    {
+      e->type = FD_DIR;
+      e->dir = dir_open (inode_reopen (file_get_inode (f)));
+      e->file = NULL;
+      file_close (f);
+      if (e->dir == NULL)
+        {
+          free (e);
+          return -1;
+        }
+    }
   cur->fd_table[fd] = e;
   return fd;
 }
@@ -373,10 +396,7 @@ static int sys_filesize (int fd)
 {
   struct file *f = get_file (fd);
   if (f == NULL) return -1;
-  lock_acquire (&filesys_lock);
-  int n = file_length (f);
-  lock_release (&filesys_lock);
-  return n;
+  return file_length (f);
 }
 
 static int
@@ -400,9 +420,7 @@ sys_read (int fd, void *buf, unsigned size)
     case FD_FILE:
       {
         pin_user (buf, size, true);
-        lock_acquire (&filesys_lock);
         int n = file_read (e->file, buf, size);
-        lock_release (&filesys_lock);
         unpin_user (buf, size);
         return n;
       }
@@ -443,9 +461,7 @@ static int sys_write (int fd, const void *buf, unsigned size)
     case FD_FILE:
       {
         pin_user (buf, size, false);
-        lock_acquire (&filesys_lock);
         int n = file_write (e->file, buf, size);
-        lock_release (&filesys_lock);
         unpin_user (buf, size);
         return n;
       }
@@ -460,19 +476,14 @@ static void sys_seek (int fd, unsigned pos)
   struct file *f = get_file (fd);
   if (f == NULL) return;
   if ((int) pos < 0) pos = INT_MAX;
-  lock_acquire (&filesys_lock);
   file_seek (f, pos);
-  lock_release (&filesys_lock);
 }
 
 static unsigned sys_tell (int fd)
 {
   struct file *f = get_file (fd);
   if (f == NULL) return (unsigned) -1;
-  lock_acquire (&filesys_lock);
-  unsigned n = file_tell (f);
-  lock_release (&filesys_lock);
-  return n;
+  return file_tell (f);
 }
 
 static void
@@ -642,9 +653,10 @@ fd_entry_close (struct fd_entry *e)
   switch (e->type)
     {
     case FD_FILE:
-      lock_acquire (&filesys_lock);
       file_close (e->file);
-      lock_release (&filesys_lock);
+      break;
+    case FD_DIR:
+      dir_close (e->dir);
       break;
     case FD_PIPE_R:
       pipe_close_end (e->pipe, true);
@@ -679,6 +691,7 @@ fd_install_pipe_reader (struct thread *t, int fd, struct pipe *p)
     }
   e->type = FD_PIPE_R;
   e->file = NULL;
+  e->dir = NULL;
   e->pipe = p;
   t->fd_table[fd] = e;
   return true;
@@ -725,12 +738,64 @@ sys_pipe (int *fds)
       free (we);
       return -1;
     }
-  re->type = FD_PIPE_R;  re->file = NULL;  re->pipe = p;
-  we->type = FD_PIPE_W;  we->file = NULL;  we->pipe = p;
+  re->type = FD_PIPE_R;  re->file = NULL;  re->dir = NULL;  re->pipe = p;
+  we->type = FD_PIPE_W;  we->file = NULL;  we->dir = NULL;  we->pipe = p;
   cur->fd_table[rfd] = re;
   cur->fd_table[wfd] = we;
 
   fds[0] = rfd;   
   fds[1] = wfd;
   return 0;
+}
+static bool
+sys_chdir (const char *dir)
+{
+  size_t n = check_user_string (dir);
+  pin_user (dir, n, false);
+  bool ok = filesys_chdir (dir);
+  unpin_user (dir, n);
+  return ok;
+}
+
+static bool
+sys_mkdir (const char *dir)
+{
+  size_t n = check_user_string (dir);
+  pin_user (dir, n, false);
+  bool ok = filesys_mkdir (dir);
+  unpin_user (dir, n);
+  return ok;
+}
+
+static bool
+sys_readdir (int fd, char *name)
+{
+  check_user_buffer (name, NAME_MAX + 1, true);
+  struct fd_entry *e = get_entry (fd);
+  if (e == NULL || e->type != FD_DIR)
+    return false;
+  pin_user (name, NAME_MAX + 1, true);
+  bool ok = dir_readdir (e->dir, name);
+  unpin_user (name, NAME_MAX + 1);
+  return ok;
+}
+
+static bool
+sys_isdir (int fd)
+{
+  struct fd_entry *e = get_entry (fd);
+  return e != NULL && e->type == FD_DIR;
+}
+
+static int
+sys_inumber (int fd)
+{
+  struct fd_entry *e = get_entry (fd);
+  if (e == NULL)
+    return -1;
+  if (e->type == FD_DIR)
+    return inode_get_inumber (dir_get_inode (e->dir));
+  if (e->type == FD_FILE)
+    return inode_get_inumber (file_get_inode (e->file));
+  return -1;
 }

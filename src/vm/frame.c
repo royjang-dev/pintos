@@ -58,7 +58,7 @@ static void *frame_evict (struct page *p)
 	    continue;
 	}
         v = f->page;
-        if (!lock_try_acquire (&v->lock)) 
+        if (!lock_try_acquire (&v->lock))
         { 
             v = NULL; 
             continue;

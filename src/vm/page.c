@@ -82,6 +82,7 @@ bool spt_add_file_page (void *upage, struct file *file, off_t ofs, uint32_t read
                        ofs, read_bytes, zero_bytes, writable);
 }
 
+// Adds a page to the supplemental page table. Returns true on success, false on failure.
 static bool spt_add_page (enum page_kind kind, void *upage, struct file *file, off_t ofs, uint32_t read_bytes, uint32_t zero_bytes, bool writable)
 {
   struct thread *t = thread_current ();
@@ -164,10 +165,10 @@ static bool fault_load (void *fault_addr, bool write, void *esp, bool pin)
   if (!t->spt_ready)
     return false;
   void *upage = pg_round_down (fault_addr);
-  struct page *p = spt_find (&t->spt, upage); // Look up the page in the supplemental page table
+  struct page *p = spt_find (&t->spt, upage);
   if (p == NULL)
   {
-    if (!is_stack_access (fault_addr, esp) || !spt_add_zero_page (upage, true))
+    if (!is_stack_access (fault_addr, esp) || !spt_add_zero_page (upage, true)) // If the access is not a stack access or adding a zero page fails, return false
       return false;
     p = spt_find (&t->spt, upage);
   }
