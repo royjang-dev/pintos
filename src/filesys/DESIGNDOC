@@ -1,6 +1,6 @@
 
-       	       	     +-------------------------+
-		     |		CS 140	       |
+       	 +-------------------------+
+		     |		      CS 140	       |
 		     | PROJECT 4: FILE SYSTEMS |
 		     |	   DESIGN DOCUMENT     |
 		     +-------------------------+
@@ -16,6 +16,25 @@ Seryong Jang <royjang1996@gmail.com>
 
 >> If you have any preliminary comments on your submission, notes for the
 >> TAs, or extra credit, please give them here.
+
+Built on top of project 2 (VM is left disabled in filesys/Make.vars).
+
+Extra credit: the dentry cache IS implemented (filesys/dcache.c).
+
+	- One global hash table, key = absolute path, value = inumber.
+	- Relative paths are never cached.
+	- filesys_create/open/remove look up the full path first, then the
+	  parent path, and only walk from the root if both miss.
+	- On remove, every entry with the removed inumber is deleted (for a
+	  directory, entries containing ".." are dropped as well).
+	- Boot option -no-dcache turns it off, used for the comparison below.
+
+	filesys/base/lg-tree		Total ticks
+	  without dentry cache		3149 ~ 3599
+	  with dentry cache		 134 ~  137
+
+	$ make tests/filesys/base/lg-tree.result
+	$ make tests/filesys/base/lg-tree.result KERNELFLAGS=-no-dcache
 
 >> Please cite any offline or online sources you consulted while
 >> preparing your submission, other than the Pintos documentation, course
@@ -34,24 +53,24 @@ In "filesys/inode.c":
 
 struct inode_disk
   {
-    block_sector_t direct[DIRECT_CNT];	/* Direct data block pointers */
-    block_sector_t indirect;		/* Singly indirect block pointers */
-    block_sector_t dindirect;		/* Doubly indirect block pointers */
-    off_t length;                       /* File size in bytes */
-    unsigned magic;                     /* Magic number */
-    uint32_t is_dir;			/* Nonzero if directory, sero if file */
+    block_sector_t direct[DIRECT_CNT];
+    block_sector_t indirect;
+    block_sector_t dindirect;
+    off_t length;                       /* File size in bytes. */
+    unsigned magic;                     /* Magic number. */
+    uint32_t is_dir;
   };
 
 struct inode
   {
-    struct list_elem elem;              /* Element in inode list */
-    block_sector_t sector;              /* Sector number of disk location */
-    int open_cnt;                       /* Number of openers */
-    bool removed;                       /* True if deleted, false otherwise */
-    int deny_write_cnt;                 /* 0: writes ok, >0: deny writes */
-    bool is_dir;			/* true if directoty, false otherwise */
-    struct lock grow_lock;              /* Serializes file extension */
-    struct lock dir_lock;               /* Serializes directory updates */
+    struct list_elem elem;              /* Element in inode list. */
+    block_sector_t sector;              /* Sector number of disk location. */
+    int open_cnt;                       /* Number of openers. */
+    bool removed;                       /* True if deleted, false otherwise. */
+    int deny_write_cnt;                 /* 0: writes ok, >0: deny writes. */
+    bool is_dir;
+    struct lock grow_lock;              /* Serializes file extension. */
+    struct lock dir_lock;               /* Serializes directory updates. */
   };
 
 >> A2: What is the maximum size of a file supported by your inode
@@ -59,11 +78,10 @@ struct inode
 
 Each block is BLOCK_SECTOR_SIZE = 512 bytes. Each block_sector_t pointer is 4 bytes.
 Which gives PTRS_PER_BLOCK: 512 / 4 = 128 pointers per index sector.
-
 struct inode_disk uses 123 direct pointers, 1 singly indirect pointer, 1 doubly indirect pointer.
 In addition, we add 4 bytes for length, 4 for magic and 4 more for is_dir, which gives 12 bytes.
 
-Totaling: 125 * 4 + 12 = 512 bytes
+Total: 125 * 4 + 12 = 512 bytes
 
 	- Direct blocks:		123 * 1 = 123 sectors
 	- Direct indirect block:	1 * 128 = 128 sectors
@@ -85,8 +103,12 @@ single file can span the entire partition minus filesystem metadata.
 >> extend a file at the same time.
 
 In inode_write_at(), when end > inode_length (inode), the thread acquires the lock.
+if (end > inode_length (inode)){
+  lock_acquire (&inode->grow_lock);
+  ...
+}
 
-So only the first thread to acquire the lock can set growing to true. Hence only that thread will
+So only first thread which acquire the lock can set growing to true. Hence only that thread will
 be able to extend the file. When that task is finished, it will release the lock.
 
 Any second thread that is waiting wakes up, re-checks the if() condition and find that the file is already
@@ -185,10 +207,64 @@ We chose this combination because:
 >> `struct' member, global or static variable, `typedef', or
 >> enumeration.  Identify the purpose of each in 25 words or less.
 
+In "threads/thread.h", struct thread:
+    struct dir *cwd;
+
+In "userprog/process.c", struct exec_args:
+    struct dir *cwd;
+
+In "userprog/syscall.c":
+    enum fd_type { FD_FILE, FD_DIR, FD_PIPE_R, FD_PIPE_W };   /* FD_DIR added. */
+
+    struct fd_entry
+      {
+        ...
+        struct dir *dir;
+      };
+
+In "filesys/filesys.c":
+    #define PART_MAX (NAME_MAX + 1)  
+
+In "filesys/inode.c": is_dir in inode_disk / inode and dir_lock
+
+In "filesys/dcache.c" (dentry cache):
+    struct dentry
+    {
+      struct hash_elem elem;
+      char *path;
+      block_sector_t inumber;
+      struct dentry *next;
+    };
+
+    bool dcache_enabled = true;     /* Cleared by -no-dcache. */
+    static struct hash dentries;    /* Path -> inumber table. */
+    static struct lock dcache_lock; /* Guards the table. */
+
 ---- ALGORITHMS ----
 
 >> B2: Describe your code for traversing a user-specified path.  How
 >> do traversals of absolute and relative paths differ?
+
+open_parent() splits off the last component into NAME and returns the
+directory that should hold it. walk() follows the remaining components
+with one dir_lookup() each, and fails if any component is not a
+directory.
+
+    if (*path != '/')
+      return walk (open_cwd (), path, last);      /* relative */
+    ...
+    dir = cached_dir (parent);                    /* absolute */
+    if (dir == NULL)
+      dir = walk (dir_open_root (), parent, parent + len);
+
+	- Absolute: start at the root, but try the dentry cache for the
+	  parent path first.
+	- Relative: start at dir_reopen (cwd), or the root if cwd is NULL.
+	  Never cached.
+
+"." and ".." need no special case: dir_create() writes them as real
+entries, so dir_lookup() resolves them like any other name. readdir
+skips them. "/" gives an empty NAME, which means "the root itself".
 
 ---- SYNCHRONIZATION ----
 
@@ -197,15 +273,61 @@ We chose this combination because:
 >> should succeed, as should only one of two simultaneous attempts to
 >> create a file with the same name, and so on.
 
+Each directory inode has a dir_lock. dir_lookup, dir_add and dir_remove
+hold it across the whole check-then-modify, so both steps happen as one
+atomic action.
+
+    inode_lock (dir->inode);
+    if (inode_is_removed (dir->inode))
+      goto done;
+    if (lookup (dir, name, NULL, NULL))     /* already exists */
+      goto done;
+    ... write the new entry ...
+   done:
+    inode_unlock (dir->inode);
+
+	- Two creates with the same name: the second dir_add() sees the name
+	  and fails. create() then inode_remove()s its new inode.
+	- Two removes: the second lookup() finds no entry and fails.
+	- dir_lookup() calls inode_open() while holding the lock, so an inode
+	  cannot be freed between finding its entry and opening it.
+	- Removing a directory locks the parent first, then the child
+	  (always this order), checks that it is empty, then marks it
+	  removed.
+	- filesys_remove() holds dcache_lock across dir_remove() and
+	  dcache_invalidate(), and dcache inserts skip removed inodes, so
+	  the dentry cache never points to a freed inode.
+
 >> B5: Does your implementation allow a directory to be removed if it
 >> is open by a process or if it is in use as a process's current
 >> working directory?  If so, what happens to that process's future
 >> file system operations?  If not, how do you prevent it?
 
+Yes, as long as it is empty (except "." and ".."). It is marked removed
+and its blocks are freed when the last opener closes it.
+
+After that, dir_lookup() and dir_add() on it fail:
+    if (!inode_is_removed (dir->inode) && lookup (dir, name, &e, NULL))
+      *inode = inode_open (e.inode_sector);
+
+So opening ".", "..", or any relative path, and creating files inside it
+all fail. Absolute paths still work. The root cannot be removed since
+"/" has an empty name, and dir_remove() refuses "." and "..".
+
 ---- RATIONALE ----
 
 >> B6: Explain why you chose to represent the current directory of a
 >> process the way you did.
+
+cwd is an open struct dir *, not a path string.
+	- It holds the inode open, so the directory cannot be freed under
+	  the process, and a removal is detected through the removed flag.
+	- Relative lookups start right away, with no re-parsing of a stored
+	  path, which could go stale anyway.
+	- exec gives the child dir_reopen (parent cwd), so the two are
+	  independent afterwards. chdir in one does not affect the other.
+	- NULL means root, so kernel threads and the first process need no
+	  setup.
 
 			     BUFFER CACHE
 			     ============
@@ -216,14 +338,87 @@ We chose this combination because:
 >> `struct' member, global or static variable, `typedef', or
 >> enumeration.  Identify the purpose of each in 25 words or less.
 
+In "filesys/cache.c":
+
+    #define CACHE_SIZE 64               /* Max cached sectors. */
+    #define FLUSH_PERIOD TIMER_FREQ     /* Write-behind period, 1 second. */
+    #define RA_SIZE 16                  /* Read-ahead queue length. */
+
+    struct cache_entry
+    {
+      block_sector_t sector;
+      block_sector_t evicting;    /* Old sector still being written back. */
+      bool valid;
+      bool dirty;
+      bool busy;                  /* Disk I/O for this slot in progress. */
+      bool writing;               /* Flush of this slot in progress. */
+      bool meta;
+      int users;
+      int chance;
+      uint8_t data[BLOCK_SECTOR_SIZE];
+    };
+
+    static struct cache_entry cache[CACHE_SIZE];  /* The cache. */
+    static struct lock cache_lock;      /* Guards all slot metadata. */
+    static struct condition cache_cond; /* Signals I/O done or slot freed. */
+    static size_t clock_hand;           /* Clock position. */
+
+    static block_sector_t ra_queue[RA_SIZE];      /* Pending read-ahead sectors. */
+    static size_t ra_head, ra_cnt;      /* Ring buffer head and count. */
+    static struct lock ra_lock;         /* Guards the queue. */
+    static struct condition ra_cond;    /* Wakes the read-ahead thread. */
+
 ---- ALGORITHMS ----
 
 >> C2: Describe how your cache replacement algorithm chooses a cache
 >> block to evict.
 
+Clock (second chance) with a bias for metadata. Each access sets
+chance = 2 for inode/index blocks and 1 for data, so metadata survives
+one extra sweep. Free slots are used first, and slots in use or under
+I/O are skipped.
+
+    if (!e->valid)
+      return e;
+    if (e->busy || e->writing || e->users > 0)
+      continue;
+    if (e->chance > 0)
+      {
+        e->chance--;
+        continue;
+      }
+    return e;
+
+Three sweeps are enough to reach chance 0. If every slot is in use, the
+caller waits on cache_cond.
+
 >> C3: Describe your implementation of write-behind.
 
+Writes only change the cached copy and set dirty. A dirty block goes to
+disk in three cases:
+
+	1. Eviction: cache_get() writes the old block back before reusing
+	   the slot.
+	2. The "cache-flush" thread: timer_sleep (FLUSH_PERIOD), then
+	   cache_flush(), with no busy waiting.
+	3. filesys_done() -> cache_done(): waits for in-flight I/O, then
+	   writes every dirty block.
+
+cache_flush() clears dirty before the disk write, so a write that
+lands during the flush sets dirty again and is not lost.
+
 >> C4: Describe your implementation of read-ahead.
+
+After inode_read_at() copies its data, it queues the file's next block:
+
+    size_t next = DIV_ROUND_UP (offset, BLOCK_SECTOR_SIZE);
+    if ((off_t) next * BLOCK_SECTOR_SIZE < length)
+      cache_prefetch (index_to_sector (inode, next));
+
+cache_prefetch() only puts the sector in ra_queue (dropped if full) and
+signals ra_cond, so the reader returns right away. The "cache-ra"
+thread pops the sector and loads it with cache_get() in the background.
+Directories are skipped, since their reads are small and frequent.
 
 ---- SYNCHRONIZATION ----
 
@@ -231,34 +426,44 @@ We chose this combination because:
 >> buffer cache block, how are other processes prevented from evicting
 >> that block?
 
+Each slot has a users count. cache_get() increments it under cache_lock
+before returning the slot, and cache_put() decrements it after the
+memcpy. pick_victim() skips any slot with users > 0, so a block cannot
+be evicted while someone is copying in or out of it.
+
+    e = cache_get (sector, meta, NULL);     /* users++ */
+    memcpy (buf, e->data + ofs, size);
+    cache_put (e, false);                   /* users-- */
+
 >> C6: During the eviction of a block from the cache, how are other
 >> processes prevented from attempting to access the block?
+
+The slot is marked busy for the whole write-back + load, and the old
+sector is kept in evicting. find_entry() matches both the new and the
+old sector:
+
+    if ((e->valid && e->sector == sector)
+        || (e->busy && e->evicting == sector))
+      return e;
+
+Anyone who finds a busy slot waits on cache_cond and retries the lookup
+when the I/O finishes. A reader of the old sector therefore cannot read
+stale disk data before the write-back completes, and a reader of the
+new sector cannot see the slot before it is loaded. The disk I/O itself
+runs without cache_lock, so other slots stay usable.
 
 ---- RATIONALE ----
 
 >> C7: Describe a file workload likely to benefit from buffer caching,
 >> and workloads likely to benefit from read-ahead and write-behind.
 
-			   SURVEY QUESTIONS
-			   ================
+	- Buffer cache: re-touching the same few blocks, e.g. path lookups
+	  through the same directories, inode and index blocks, and small
+	  files read many times.
+	- Read-ahead: sequential reads of a large file, e.g. loading an
+	  executable, cat, or lg-seq-block.
+	- Write-behind: many small writes to the same block, e.g. appending
+	  to a file, adding directory entries, or the free-map bitmap
+	  rewritten on every allocation. These merge into one disk write,
+	  and a temp file deleted before the flush never reaches the disk.
 
-Answering these questions is optional, but it will help us improve the
-course in future quarters.  Feel free to tell us anything you
-want--these questions are just to spur your thoughts.  You may also
-choose to respond anonymously in the course evaluations at the end of
-the quarter.
-
->> In your opinion, was this assignment, or any one of the three problems
->> in it, too easy or too hard?  Did it take too long or too little time?
-
->> Did you find that working on a particular part of the assignment gave
->> you greater insight into some aspect of OS design?
-
->> Is there some particular fact or hint we should give students in
->> future quarters to help them solve the problems?  Conversely, did you
->> find any of our guidance to be misleading?
-
->> Do you have any suggestions for the TAs to more effectively assist
->> students in future quarters?
-
->> Any other comments?
